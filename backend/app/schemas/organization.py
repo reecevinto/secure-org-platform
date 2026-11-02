@@ -45,3 +45,23 @@ class OrganizationCreateResponse(BaseModel):
     created_at: datetime
     updated_at: datetime
     membership: OrganizationMembershipSummary
+
+
+class OrganizationReadResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True, extra="forbid")
+
+    id: uuid.UUID
+    name: str
+    description: str | None
+    status: str
+    created_at: datetime
+    updated_at: datetime
+
+
+class OrganizationListResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    items: list[OrganizationReadResponse]
+    limit: int
+    offset: int
+    total: int

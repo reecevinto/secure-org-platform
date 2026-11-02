@@ -1,3 +1,6 @@
+from uuid import UUID
+
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session as DatabaseSession
 
 from app.models.organization import Organization
@@ -6,8 +9,14 @@ from app.models.session import Session as AuthSession
 from app.schemas.organization import (
     OrganizationCreateRequest,
     OrganizationCreateResponse,
+    OrganizationListResponse,
     OrganizationMembershipSummary,
+    OrganizationReadResponse,
 )
+
+
+class OrganizationNotFoundError(Exception):
+    """Raised when an organization is unavailable to the requesting member."""
 
 
 def create_organization(
@@ -58,3 +67,84 @@ def create_organization(
             status=membership.status,
         ),
     )
+
+
+def list_organizations_for_member(
+    db: DatabaseSession,
+    *,
+    user_id: UUID,
+    limit: int,
+    offset: int,
+) -> OrganizationListResponse:
+    """List only organizations where the user has an active membership."""
+
+    membership_scope = (
+        select(Organization.id)
+        .join(
+            OrganizationMembership,
+            OrganizationMembership.organization_id == Organization.id,
+        )
+        .where(
+            OrganizationMembership.user_id == user_id,
+            OrganizationMembership.status == "active",
+        )
+    )
+
+    total = db.scalar(select(func.count()).select_from(membership_scope.subquery()))
+
+    organizations = db.scalars(
+        select(Organization)
+        .join(
+            OrganizationMembership,
+            OrganizationMembership.organization_id == Organization.id,
+        )
+        .where(
+            OrganizationMembership.user_id == user_id,
+            OrganizationMembership.status == "active",
+        )
+        .order_by(
+            Organization.created_at.desc(),
+            Organization.id.asc(),
+        )
+        .offset(offset)
+        .limit(limit)
+    ).all()
+
+    return OrganizationListResponse(
+        items=[
+            OrganizationReadResponse.model_validate(organization)
+            for organization in organizations
+        ],
+        limit=limit,
+        offset=offset,
+        total=total or 0,
+    )
+
+
+def get_organization_for_member(
+    db: DatabaseSession,
+    *,
+    organization_id: UUID,
+    user_id: UUID,
+) -> OrganizationReadResponse:
+    """Retrieve an organization only through an active membership."""
+
+    statement = (
+        select(Organization)
+        .join(
+            OrganizationMembership,
+            OrganizationMembership.organization_id == Organization.id,
+        )
+        .where(
+            Organization.id == organization_id,
+            OrganizationMembership.user_id == user_id,
+            OrganizationMembership.status == "active",
+        )
+    )
+
+    organization = db.scalar(statement)
+
+    if organization is None:
+        raise OrganizationNotFoundError
+
+    return OrganizationReadResponse.model_validate(organization)

@@ -1,6 +1,7 @@
 from typing import Annotated
+from uuid import UUID
 
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session as DatabaseSession
 
 from app.core.authentication import get_current_session
@@ -9,8 +10,15 @@ from app.models.session import Session as AuthSession
 from app.schemas.organization import (
     OrganizationCreateRequest,
     OrganizationCreateResponse,
+    OrganizationListResponse,
+    OrganizationReadResponse,
 )
-from app.services.organization import create_organization
+from app.services.organization import (
+    OrganizationNotFoundError,
+    create_organization,
+    get_organization_for_member,
+    list_organizations_for_member,
+)
 
 router = APIRouter(
     prefix="/api/v1/organizations",
@@ -35,3 +43,49 @@ def create_organization_endpoint(
         session=session,
         request=request,
     )
+
+
+@router.get(
+    "",
+    response_model=OrganizationListResponse,
+    status_code=status.HTTP_200_OK,
+)
+def list_organizations_endpoint(
+    session: Annotated[AuthSession, Depends(get_current_session)],
+    db: Annotated[DatabaseSession, Depends(get_db)],
+    limit: Annotated[int, Query(ge=1, le=100)] = 20,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> OrganizationListResponse:
+    """List organizations where the authenticated user is an active member."""
+
+    return list_organizations_for_member(
+        db,
+        user_id=session.user_id,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@router.get(
+    "/{organization_id}",
+    response_model=OrganizationReadResponse,
+    status_code=status.HTTP_200_OK,
+)
+def get_organization_endpoint(
+    organization_id: UUID,
+    session: Annotated[AuthSession, Depends(get_current_session)],
+    db: Annotated[DatabaseSession, Depends(get_db)],
+) -> OrganizationReadResponse:
+    """Retrieve an organization accessible to the authenticated user."""
+
+    try:
+        return get_organization_for_member(
+            db,
+            organization_id=organization_id,
+            user_id=session.user_id,
+        )
+    except OrganizationNotFoundError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Organization not found.",
+        ) from None
