@@ -8,8 +8,16 @@ from sqlalchemy.orm import Session as DatabaseSession
 from app.models.organization import Organization
 from app.models.organization_membership import OrganizationMembership
 from app.models.session import Session as AuthSession
-from app.schemas.organization import OrganizationCreateRequest
-from app.services.organization import create_organization
+from app.schemas.organization import (
+    OrganizationCreateRequest,
+    OrganizationUpdateRequest,
+)
+from app.services.organization import (
+    OrganizationNotFoundError,
+    OrganizationUpdateForbiddenError,
+    create_organization,
+    update_organization_for_member,
+)
 
 
 def create_auth_session() -> AuthSession:
@@ -124,3 +132,153 @@ def test_create_organization_rolls_back_if_membership_write_fails() -> None:
 
     db.rollback.assert_called_once()
     db.commit.assert_not_called()
+
+
+def create_organization_and_membership(
+    *,
+    role: str = "owner",
+    status: str = "active",
+) -> tuple[Organization, OrganizationMembership]:
+    now = datetime.now(UTC)
+
+    organization = Organization(
+        id=uuid.uuid4(),
+        name="Original Organization",
+        description="Original description",
+        status="active",
+        created_at=now,
+        updated_at=now,
+    )
+
+    membership = OrganizationMembership(
+        id=uuid.uuid4(),
+        organization_id=organization.id,
+        user_id=uuid.uuid4(),
+        role=role,
+        status=status,
+        created_at=now,
+        updated_at=now,
+    )
+
+    return organization, membership
+
+
+def create_update_mock_db(
+    organization: Organization,
+    membership: OrganizationMembership,
+) -> MagicMock:
+    db = MagicMock(spec=DatabaseSession)
+    db.execute.return_value.one_or_none.return_value = (
+        organization,
+        membership,
+    )
+    db.refresh.side_effect = lambda obj: None
+
+    return db
+
+
+def test_update_organization_allows_owner() -> None:
+    organization, membership = create_organization_and_membership()
+    db = create_update_mock_db(organization, membership)
+
+    response = update_organization_for_member(
+        db,
+        organization_id=organization.id,
+        user_id=membership.user_id,
+        request=OrganizationUpdateRequest(
+            name="Updated Organization",
+        ),
+    )
+
+    assert response.id == organization.id
+    assert response.name == "Updated Organization"
+    assert response.description == "Original description"
+
+    db.commit.assert_called_once()
+    db.rollback.assert_not_called()
+    db.refresh.assert_called_once_with(organization)
+
+
+def test_update_organization_allows_admin() -> None:
+    organization, membership = create_organization_and_membership(
+        role="admin",
+    )
+    db = create_update_mock_db(organization, membership)
+
+    response = update_organization_for_member(
+        db,
+        organization_id=organization.id,
+        user_id=membership.user_id,
+        request=OrganizationUpdateRequest(
+            description="Updated description",
+        ),
+    )
+
+    assert response.name == "Original Organization"
+    assert response.description == "Updated description"
+
+    db.commit.assert_called_once()
+    db.rollback.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "role",
+    ["manager", "standard_user", "read_only"],
+)
+def test_update_organization_rejects_insufficient_role(
+    role: str,
+) -> None:
+    organization, membership = create_organization_and_membership(
+        role=role,
+    )
+    db = create_update_mock_db(organization, membership)
+
+    with pytest.raises(OrganizationUpdateForbiddenError):
+        update_organization_for_member(
+            db,
+            organization_id=organization.id,
+            user_id=membership.user_id,
+            request=OrganizationUpdateRequest(
+                name="Unauthorized Update",
+            ),
+        )
+
+    assert organization.name == "Original Organization"
+    db.commit.assert_not_called()
+    db.rollback.assert_not_called()
+
+
+def test_update_organization_rejects_missing_active_membership() -> None:
+    organization, membership = create_organization_and_membership()
+    db = create_update_mock_db(organization, membership)
+    db.execute.return_value.one_or_none.return_value = None
+
+    with pytest.raises(OrganizationNotFoundError):
+        update_organization_for_member(
+            db,
+            organization_id=organization.id,
+            user_id=membership.user_id,
+            request=OrganizationUpdateRequest(
+                name="Unauthorized Update",
+            ),
+        )
+
+    db.commit.assert_not_called()
+
+
+def test_update_organization_rolls_back_on_commit_failure() -> None:
+    organization, membership = create_organization_and_membership()
+    db = create_update_mock_db(organization, membership)
+    db.commit.side_effect = RuntimeError("simulated commit failure")
+
+    with pytest.raises(RuntimeError, match="simulated commit failure"):
+        update_organization_for_member(
+            db,
+            organization_id=organization.id,
+            user_id=membership.user_id,
+            request=OrganizationUpdateRequest(
+                name="Updated Organization",
+            ),
+        )
+
+    db.rollback.assert_called_once()

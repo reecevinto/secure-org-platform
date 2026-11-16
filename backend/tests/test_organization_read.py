@@ -45,6 +45,7 @@ def create_organization(
     name: str,
     user: User,
     membership_status: str,
+    membership_role: str = "owner",
 ) -> Organization:
     organization = Organization(
         name=name,
@@ -58,7 +59,7 @@ def create_organization(
         OrganizationMembership(
             organization_id=organization.id,
             user_id=user.id,
-            role="owner",
+            role=membership_role,
             status=membership_status,
         )
     )
@@ -147,6 +148,7 @@ def test_list_organizations_returns_only_active_memberships_with_pagination(
         assert body["offset"] == 0
         assert body["total"] == 2
         assert len(body["items"]) == 1
+
         returned_ids = {item["id"] for item in body["items"]}
         assert returned_ids.issubset(
             {
@@ -245,7 +247,10 @@ def test_get_organization_requires_active_membership_and_hides_inaccessible_reso
             headers=headers,
         )
 
-        assert accessible_response.status_code == 200
+        assert accessible_response.status_code == 200, (
+            f"Expected 200 but received {accessible_response.status_code}. "
+            f"Response: {accessible_response.text}"
+        )
         assert accessible_response.json()["id"] == str(active.id)
         assert "membership" not in accessible_response.json()
 
@@ -286,3 +291,192 @@ def test_organization_read_endpoints_require_authentication(
 
     assert list_response.status_code == 401
     assert detail_response.status_code == 401
+
+
+@pytest.mark.parametrize(
+    "membership_role",
+    ["owner", "admin"],
+)
+def test_update_organization_allows_owner_and_admin(
+    organization_read_client: tuple[TestClient, DatabaseSession],
+    unique_test_email: str,
+    membership_role: str,
+) -> None:
+    client, db = organization_read_client
+    user, auth_session = create_user_and_session(db, unique_test_email)
+
+    try:
+        organization = create_organization(
+            db,
+            name=f"Update Test {uuid.uuid4()}",
+            user=user,
+            membership_status="active",
+            membership_role=membership_role,
+        )
+        original_description = organization.description
+
+        headers = {
+            "session-identifier": auth_session.session_identifier,
+        }
+
+        response = client.patch(
+            f"/api/v1/organizations/{organization.id}",
+            headers=headers,
+            json={"name": "Updated Organization"},
+        )
+
+        assert response.status_code == 200, response.text
+
+        body = response.json()
+        assert body["id"] == str(organization.id)
+        assert body["name"] == "Updated Organization"
+        assert body["description"] == original_description
+
+        db.refresh(organization)
+
+        assert organization.name == "Updated Organization"
+        assert organization.description == original_description
+
+        response = client.patch(
+            f"/api/v1/organizations/{organization.id}",
+            headers=headers,
+            json={"description": ""},
+        )
+
+        assert response.status_code == 200, response.text
+
+        body = response.json()
+        assert body["name"] == "Updated Organization"
+        assert body["description"] is None
+
+        db.refresh(organization)
+
+        assert organization.name == "Updated Organization"
+        assert organization.description is None
+
+    finally:
+        clean_up_user_data(db, user.id)
+
+
+@pytest.mark.parametrize(
+    "membership_role",
+    [
+        "manager",
+        "standard_user",
+        "read_only",
+    ],
+)
+def test_update_organization_rejects_lower_privilege_members(
+    organization_read_client: tuple[TestClient, DatabaseSession],
+    unique_test_email: str,
+    membership_role: str,
+) -> None:
+    client, db = organization_read_client
+    user, auth_session = create_user_and_session(db, unique_test_email)
+
+    try:
+        organization = create_organization(
+            db,
+            name=f"Restricted Update {uuid.uuid4()}",
+            user=user,
+            membership_status="active",
+            membership_role=membership_role,
+        )
+        original_name = organization.name
+        original_description = organization.description
+
+        response = client.patch(
+            f"/api/v1/organizations/{organization.id}",
+            headers={
+                "session-identifier": auth_session.session_identifier,
+            },
+            json={"name": "Unauthorized Modification"},
+        )
+
+        assert response.status_code == 403, response.text
+
+        db.refresh(organization)
+
+        assert organization.name == original_name
+        assert organization.description == original_description
+
+    finally:
+        clean_up_user_data(db, user.id)
+
+
+def test_update_organization_hides_suspended_membership(
+    organization_read_client: tuple[TestClient, DatabaseSession],
+    unique_test_email: str,
+) -> None:
+    client, db = organization_read_client
+    user, auth_session = create_user_and_session(db, unique_test_email)
+
+    try:
+        organization = create_organization(
+            db,
+            name=f"Suspended Update {uuid.uuid4()}",
+            user=user,
+            membership_status="suspended",
+        )
+        original_name = organization.name
+
+        response = client.patch(
+            f"/api/v1/organizations/{organization.id}",
+            headers={
+                "session-identifier": auth_session.session_identifier,
+            },
+            json={"name": "Unauthorized Modification"},
+        )
+
+        assert response.status_code == 404, response.text
+        assert response.json()["detail"] == "Organization not found."
+
+        db.refresh(organization)
+
+        assert organization.name == original_name
+
+    finally:
+        clean_up_user_data(db, user.id)
+
+
+def test_update_organization_prevents_cross_tenant_access(
+    organization_read_client: tuple[TestClient, DatabaseSession],
+    unique_test_email: str,
+) -> None:
+    client, db = organization_read_client
+
+    owner, _ = create_user_and_session(db, unique_test_email)
+    unrelated_user, unrelated_session = create_user_and_session(
+        db,
+        f"unrelated-{uuid.uuid4()}@example.test",
+    )
+
+    try:
+        organization = create_organization(
+            db,
+            name=f"Tenant Isolation {uuid.uuid4()}",
+            user=owner,
+            membership_status="active",
+        )
+        original_name = organization.name
+        original_description = organization.description
+
+        response = client.patch(
+            f"/api/v1/organizations/{organization.id}",
+            headers={
+                "session-identifier": unrelated_session.session_identifier,
+            },
+            json={"name": "Cross Tenant Modification"},
+        )
+
+        assert response.status_code == 404, response.text
+        assert response.json()["detail"] == "Organization not found."
+
+        db.refresh(organization)
+
+        assert organization.name == original_name
+        assert organization.description == original_description
+
+    finally:
+        clean_up_user_data(db, owner.id)
+        clean_up_user_data(db, unrelated_user.id)

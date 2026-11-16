@@ -12,11 +12,16 @@ from app.schemas.organization import (
     OrganizationListResponse,
     OrganizationMembershipSummary,
     OrganizationReadResponse,
+    OrganizationUpdateRequest,
 )
 
 
 class OrganizationNotFoundError(Exception):
     """Raised when an organization is unavailable to the requesting member."""
+
+
+class OrganizationUpdateForbiddenError(Exception):
+    """Raised when an active member cannot update organization settings."""
 
 
 def create_organization(
@@ -146,5 +151,53 @@ def get_organization_for_member(
 
     if organization is None:
         raise OrganizationNotFoundError
+
+    return OrganizationReadResponse.model_validate(organization)
+
+
+def update_organization_for_member(
+    db: DatabaseSession,
+    *,
+    organization_id: UUID,
+    user_id: UUID,
+    request: OrganizationUpdateRequest,
+) -> OrganizationReadResponse:
+    """Update organization settings for an authorized active member."""
+
+    statement = (
+        select(Organization, OrganizationMembership)
+        .join(
+            OrganizationMembership,
+            OrganizationMembership.organization_id == Organization.id,
+        )
+        .where(
+            Organization.id == organization_id,
+            OrganizationMembership.user_id == user_id,
+            OrganizationMembership.status == "active",
+        )
+    )
+
+    result = db.execute(statement).one_or_none()
+
+    if result is None:
+        raise OrganizationNotFoundError
+
+    organization, membership = result
+
+    if membership.role not in {"owner", "admin"}:
+        raise OrganizationUpdateForbiddenError
+
+    try:
+        updates = request.model_dump(exclude_unset=True)
+
+        for field, value in updates.items():
+            setattr(organization, field, value)
+
+        db.commit()
+        db.refresh(organization)
+
+    except Exception:
+        db.rollback()
+        raise
 
     return OrganizationReadResponse.model_validate(organization)

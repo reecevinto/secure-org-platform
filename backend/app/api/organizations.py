@@ -12,12 +12,15 @@ from app.schemas.organization import (
     OrganizationCreateResponse,
     OrganizationListResponse,
     OrganizationReadResponse,
+    OrganizationUpdateRequest,
 )
 from app.services.organization import (
     OrganizationNotFoundError,
+    OrganizationUpdateForbiddenError,
     create_organization,
     get_organization_for_member,
     list_organizations_for_member,
+    update_organization_for_member,
 )
 
 router = APIRouter(
@@ -88,4 +91,36 @@ def get_organization_endpoint(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Organization not found.",
+        ) from None
+
+
+@router.patch(
+    "/{organization_id}",
+    response_model=OrganizationReadResponse,
+    status_code=status.HTTP_200_OK,
+)
+def update_organization_endpoint(
+    organization_id: UUID,
+    request: OrganizationUpdateRequest,
+    session: Annotated[AuthSession, Depends(get_current_session)],
+    db: Annotated[DatabaseSession, Depends(get_db)],
+) -> OrganizationReadResponse:
+    """Update organization settings for an authorized active member."""
+
+    try:
+        return update_organization_for_member(
+            db,
+            organization_id=organization_id,
+            user_id=session.user_id,
+            request=request,
+        )
+    except OrganizationNotFoundError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Organization not found.",
+        ) from None
+    except OrganizationUpdateForbiddenError:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You do not have permission to update this organization.",
         ) from None
